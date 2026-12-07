@@ -1,0 +1,570 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  Cloud security incident monitoring and guarded S3/EC2 remediation exercise.
+  Demo vulnerabilities are opt-in; remediation defaults to dry-run.
+
+Parameters:
+  AlertEmail:
+    Type: String
+    Description: Email address for SNS security alerts. Confirm the subscription after deployment.
+  EnableUnsafeDemo:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Set true only in a disposable isolated sandbox to create the empty public-read bucket and unattached open security group.
+  AcknowledgeUnsafeDemo:
+    Type: String
+    Default: 'NO'
+    AllowedValues: ['NO', 'I_ACKNOWLEDGE_TEST_ONLY']
+    Description: Must be I_ACKNOWLEDGE_TEST_ONLY when EnableUnsafeDemo is true.
+  DemoBucketName:
+    Type: String
+    Default: ir-demo-change-me-12345
+    MinLength: 3
+    MaxLength: 63
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]*[a-z0-9]$'
+    ConstraintDescription: Use a globally unique lowercase S3 bucket name.
+    Description: Replace with a globally unique empty bucket name before enabling the unsafe demo.
+  EnableAutoRemediation:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+    Description: Enables EventBridge remediation rules. Requires AutomationMode=AUTO for changes to be made.
+  AutomationMode:
+    Type: String
+    AllowedValues: [DRY_RUN, AUTO]
+    Default: DRY_RUN
+    Description: DRY_RUN logs proposed actions. AUTO applies guarded controls when rules are enabled.
+
+Rules:
+  UnsafeDemoRequiresAcknowledgment:
+    RuleCondition: !Equals [!Ref EnableUnsafeDemo, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref AcknowledgeUnsafeDemo, I_ACKNOWLEDGE_TEST_ONLY]
+        AssertDescription: Unsafe demo resources require an explicit sandbox-only acknowledgment.
+
+Conditions:
+  CreateUnsafeDemo: !And
+    - !Equals [!Ref EnableUnsafeDemo, 'true']
+    - !Equals [!Ref AcknowledgeUnsafeDemo, I_ACKNOWLEDGE_TEST_ONLY]
+  CreateAutoRemediationRules: !And
+    - !Equals [!Ref EnableAutoRemediation, 'true']
+    - !Equals [!Ref AutomationMode, AUTO]
+
+Globals:
+  Function:
+    Runtime: python3.14
+    Timeout: 20
+    MemorySize: 128
+    Architectures: [arm64]
+    Tracing: Active
+    Environment:
+      Variables:
+        AUTOMATION_MODE: !Ref AutomationMode
+
+Resources:
+  TrailLogBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailLogBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailLogBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-security-ir
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub ${TrailLogBucket.Arn}/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${AWS::StackName}-security-ir
+
+  SecurityTrail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub ${AWS::StackName}-security-ir
+      S3BucketName: !Ref TrailLogBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      EventSelectors:
+        - IncludeManagementEvents: true
+          ReadWriteType: All
+
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Cloud security incident alerts
+
+  SecurityAlertsSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref SecurityAlertsTopic
+
+  EventDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  EventDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref EventDeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgeDelivery
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt EventDeadLetterQueue.Arn
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/*
+
+  AlertFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/alert/
+      Handler: app.handler
+      Description: Sends compact SNS notifications for suspicious S3 and EC2 control-plane API calls.
+      Environment:
+        Variables:
+          ALERT_TOPIC_ARN: !Ref SecurityAlertsTopic
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref SecurityAlertsTopic
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt EventDeadLetterQueue.Arn
+
+  AlertFunctionAsyncFailureConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Qualifier: '$LATEST'
+      MaximumEventAgeInSeconds: 3600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt EventDeadLetterQueue.Arn
+
+  AlertFunctionLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AlertFunction}
+      RetentionInDays: 90
+
+  S3ApiAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Alert on S3 bucket policy, ACL, and public-access block changes.
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName:
+            - CreateBucket
+            - PutBucketPolicy
+            - DeleteBucketPolicy
+            - PutBucketAcl
+            - PutPublicAccessBlock
+            - DeletePublicAccessBlock
+            - PutAccountPublicAccessBlock
+            - DeleteAccountPublicAccessBlock
+            - PutAccessPointPolicy
+            - DeleteAccessPointPolicy
+      Targets:
+        - Id: AlertLambda
+          Arn: !GetAtt AlertFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt EventDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 5
+
+  Ec2ApiAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Alert on security group ingress authorizations and rule modifications.
+      State: ENABLED
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - ModifySecurityGroupRules
+            - CreateSecurityGroup
+      Targets:
+        - Id: AlertLambda
+          Arn: !GetAtt AlertFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt EventDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 5
+
+  AllowS3RuleInvokeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3ApiAlertRule.Arn
+
+  AllowEc2RuleInvokeAlert:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Ec2ApiAlertRule.Arn
+
+  S3RemediationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/remediate_s3/
+      Handler: app.handler
+      Description: Enables bucket-level S3 Block Public Access on the exact tagged demo bucket.
+      Environment:
+        Variables:
+          DEMO_BUCKET_NAME: !Ref DemoBucketName
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetBucketTagging
+                - s3:GetBucketPublicAccessBlock
+                - s3:PutBucketPublicAccessBlock
+              Resource: !Sub arn:${AWS::Partition}:s3:::${DemoBucketName}
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt EventDeadLetterQueue.Arn
+
+  S3RemediationAsyncFailureConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref S3RemediationFunction
+      Qualifier: '$LATEST'
+      MaximumEventAgeInSeconds: 3600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt EventDeadLetterQueue.Arn
+
+  S3RemediationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${S3RemediationFunction}
+      RetentionInDays: 90
+
+  SecurityGroupRemediationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/remediate_security_group/
+      Handler: app.handler
+      Description: Removes exact world-open SSH/RDP and all-protocol rules from tagged security groups.
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action: ec2:DescribeSecurityGroups
+              Resource: '*'
+            - Effect: Allow
+              Action: ec2:RevokeSecurityGroupIngress
+              Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*
+              Condition:
+                StringEquals:
+                  aws:ResourceTag/IRAutoRemediate: 'true'
+            - Effect: Allow
+              Action: sqs:SendMessage
+              Resource: !GetAtt EventDeadLetterQueue.Arn
+
+  SecurityGroupAsyncFailureConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref SecurityGroupRemediationFunction
+      Qualifier: '$LATEST'
+      MaximumEventAgeInSeconds: 3600
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt EventDeadLetterQueue.Arn
+
+  SecurityGroupRemediationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${SecurityGroupRemediationFunction}
+      RetentionInDays: 90
+
+  S3AutoRemediationRule:
+    Type: AWS::Events::Rule
+    Condition: CreateAutoRemediationRules
+    Properties:
+      Description: Optional automatic S3 public-access containment; resource and tag are checked by the function.
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [s3.amazonaws.com]
+          eventName:
+            - CreateBucket
+            - PutBucketPolicy
+            - DeleteBucketPolicy
+            - PutBucketAcl
+            - PutPublicAccessBlock
+            - DeletePublicAccessBlock
+      Targets:
+        - Id: S3RemediationLambda
+          Arn: !GetAtt S3RemediationFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt EventDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 5
+
+  Ec2AutoRemediationRule:
+    Type: AWS::Events::Rule
+    Condition: CreateAutoRemediationRules
+    Properties:
+      Description: Optional automatic removal of exact world-open SSH/RDP rules from approved tagged groups.
+      State: ENABLED
+      EventPattern:
+        source: [aws.ec2]
+        detail-type: [AWS API Call via CloudTrail]
+        detail:
+          eventSource: [ec2.amazonaws.com]
+          eventName:
+            - AuthorizeSecurityGroupIngress
+            - ModifySecurityGroupRules
+            - CreateSecurityGroup
+      Targets:
+        - Id: SecurityGroupRemediationLambda
+          Arn: !GetAtt SecurityGroupRemediationFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt EventDeadLetterQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 3600
+            MaximumRetryAttempts: 5
+
+  AllowS3RuleInvokeRemediator:
+    Type: AWS::Lambda::Permission
+    Condition: CreateAutoRemediationRules
+    Properties:
+      FunctionName: !Ref S3RemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3AutoRemediationRule.Arn
+
+  AllowEc2RuleInvokeRemediator:
+    Type: AWS::Lambda::Permission
+    Condition: CreateAutoRemediationRules
+    Properties:
+      FunctionName: !Ref SecurityGroupRemediationFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Ec2AutoRemediationRule.Arn
+
+  UnsafeDemoBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateUnsafeDemo
+    Properties:
+      BucketName: !Ref DemoBucketName
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: false
+        IgnorePublicAcls: false
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+      Tags:
+        - Key: IRAutoRemediate
+          Value: 'true'
+        - Key: Purpose
+          Value: IsolatedIncidentResponseExercise
+
+  UnsafeDemoBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateUnsafeDemo
+    Properties:
+      Bucket: !Ref UnsafeDemoBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DeliberatelyUnsafePublicReadForExercise
+            Effect: Allow
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub ${UnsafeDemoBucket.Arn}/*
+
+  UnsafeDemoVpc:
+    Type: AWS::EC2::VPC
+    Condition: CreateUnsafeDemo
+    Properties:
+      CidrBlock: 10.42.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: IsolatedIRDemoNoRoutes
+
+  UnsafeDemoSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateUnsafeDemo
+    Properties:
+      GroupDescription: Deliberately open SSH/RDP rules for an isolated response exercise; no ENI or route is created.
+      VpcId: !Ref UnsafeDemoVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 3389
+          ToPort: 3389
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: IRAutoRemediate
+          Value: 'true'
+        - Key: Purpose
+          Value: IsolatedIncidentResponseExercise
+
+  AlertFunctionErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when the suspicious API notification Lambda reports errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref AlertFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  S3RemediationErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when the S3 remediation function reports errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref S3RemediationFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  SecurityGroupRemediationErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when the security-group remediation function reports errors.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref SecurityGroupRemediationFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+  DeadLetterQueueDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when any target delivery or Lambda async failure reaches the shared dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt EventDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref SecurityAlertsTopic]
+
+Outputs:
+  AlertTopicArn:
+    Description: SNS topic for suspicious API-call notifications.
+    Value: !Ref SecurityAlertsTopic
+  TrailName:
+    Description: Multi-Region CloudTrail management trail.
+    Value: !Sub ${AWS::StackName}-security-ir
+  TrailLogBucketName:
+    Description: Retained S3 bucket for CloudTrail log files.
+    Value: !Ref TrailLogBucket
+  EventDeadLetterQueueUrl:
+    Description: Inspect this queue for EventBridge target delivery failures.
+    Value: !Ref EventDeadLetterQueue
+  S3RemediationFunctionName:
+    Value: !Ref S3RemediationFunction
+  SecurityGroupRemediationFunctionName:
+    Value: !Ref SecurityGroupRemediationFunction
+  UnsafeDemoBucketName:
+    Condition: CreateUnsafeDemo
+    Value: !Ref UnsafeDemoBucket
+  UnsafeDemoSecurityGroupId:
+    Condition: CreateUnsafeDemo
+    Value: !GetAtt UnsafeDemoSecurityGroup.GroupId
